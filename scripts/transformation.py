@@ -103,14 +103,6 @@ def inspect_data(source, entity, root=ROOT, run_id="local"):
     return result
 
 
-def branch_decision(source, entity, group_id, ti, run_id, root=ROOT, **_):
-    metadata = inspect_data(source, entity, root, run_id)
-    ti.xcom_push(key="availability", value=metadata)
-    branch = f"{group_id}.{'transform' if metadata['status'] == 'AVAILABLE' else 'no_data'}"
-    log_event(run_id, source, entity, branch=branch)
-    return branch
-
-
 def transform_frame(frame, source, entity):
     frame = frame.copy()
     frame.columns = normalize_columns(frame.columns)
@@ -214,7 +206,3 @@ def cleanup(source, entity, metadata, run_id, root=ROOT):
     path.unlink()
     temporary.unlink()
     log_event(run_id, source, entity, input_path=str(path), output_path=str(output), cleanup="SUCCESS")
-
-
-def no_data(source, entity, metadata, run_id):
-    log_event(run_id, source, entity, **metadata, action="Transformation skipped")

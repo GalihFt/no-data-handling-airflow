@@ -2,14 +2,10 @@
 import argparse
 import logging
 import random
-from pathlib import Path
 
 import pandas as pd
 
-try:
-    from scripts.transformation import ROOT, SOURCES, entity_path
-except ModuleNotFoundError:  # Supports python scripts/generate_dummy_data.py
-    from transformation import ROOT, SOURCES, entity_path
+from scripts.transformation import ROOT, SOURCES, entity_path
 
 LOG = logging.getLogger(__name__)
 SCENARIOS = ["all_data", "motorkux_empty", "astranet_empty", "all_empty", "partial_data",

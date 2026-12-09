@@ -1,5 +1,5 @@
-# Scope: only this project's scheduler, where LocalExecutor tasks execute.
+# Scope: hanya server sumber yang menyimpan business data.
 services:
-  airflow-scheduler:
+  checker-server:
     volumes:
-      - ./l1:/opt/airflow/l1:ro
+      - ./l1:/srv/checker/l1:ro

@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 from scripts import transformation as t
-from scripts.generate_dummy_data import generate, datasets
+from simulation.generate_dummy_data import generate, datasets
 
 
 @pytest.fixture
@@ -54,10 +54,11 @@ def test_directory_missing_and_permission_denied(batch, monkeypatch):
 
 @pytest.mark.parametrize("scenario,suffix", [("all_data", "transform"), ("all_empty", "no_data")])
 def test_fully_qualified_branch(tmp_path, scenario, suffix):
+    from scripts.check_protocol import choose_branch
     generate(scenario, root=tmp_path)
-    ti = Mock()
-    assert t.branch_decision("motorkux", "sales", "motorkux.sales", ti, "run", tmp_path) == f"motorkux.sales.{suffix}"
-    ti.xcom_push.assert_called_once()
+    metadata = t.inspect_data("motorkux", "sales", tmp_path)
+    status = "NEW_DATA" if metadata["status"] == "AVAILABLE" else "NO_DATA"
+    assert choose_branch({"status": status}, "motorkux.sales") == f"motorkux.sales.{suffix}"
 
 
 @pytest.mark.parametrize("source,entity", [(s, e) for s, es in t.SOURCES.items() for e in es])

@@ -2,10 +2,22 @@
 
 ## 1. Project Overview
 
-PoC lokal untuk membuktikan bahwa tidak adanya batch merupakan kondisi normal.
-Enam entity memiliki branching independen: batch tersedia diproses; batch kosong
-dilewati; kerusakan data atau kegagalan operasional tetap menggagalkan DAG.
-Implementasi lengkap berada langsung di root repository ini.
+PoC lokal untuk membuktikan bahwa batch kosong bukan kegagalan. Airflow meminta
+server sumber menjalankan checker, menulis history JSON, lalu membaca dan
+memvalidasi hasil sebelum memilih proses atau skip. Enam entity independen.
+
+**Lima tahap yang menjadi aturan PoC:**
+
+| Tahap | Komponen | Tanggung jawab |
+|---|---|---|
+| 1. PREPARE | Task prepare_check | Membuat identity, UUID attempt, dan alamat hasil |
+| 2. CHECKER SERVER | scripts/server_checker.py | Memeriksa staging, menulis JSON, exit sukses/gagal |
+| 3. RUN SERVER | Task run_checker | Memanggil script tahap 2 pada server simulasi |
+| 4. READ + VALIDATE | Task read_result | Membaca JSON exact attempt dan memvalidasi hasil |
+| 5. BRANCH | Task branch | Memilih transform atau no_data |
+
+Tahap 2 adalah script yang disiapkan pada server, bukan kotak task tambahan.
+Saat runtime tahap 3 menjalankan script tahap 2 dan menunggu sampai selesai.
 
 ## 2. Background
 
@@ -32,15 +44,20 @@ akan menutupi error yang sebenarnya.
 
 ```mermaid
 flowchart TD
-  A[Start] --> B[Check data per entity]
-  B -->|AVAILABLE| C[Transform]
-  B -->|NO_DATA| D[Log no_data: SUCCESS]
-  B -->|Actual error| X[FAILED]
-  C --> E[Atomic save + validasi L1]
-  E --> F[Validasi fingerprint + cleanup]
-  F --> G[Finish: none_failed_min_one_success]
-  D --> G
-  G --> H[End: all_success untuk enam finish]
+  A[Start] --> B[1 prepare_check]
+  B --> C[3 run_checker]
+  C --> D[4 read_result dan validasi]
+  D --> E[5 branch]
+  E -->|NEW_DATA| F[transform]
+  F --> G[save_to_l1]
+  G --> H[cleanup]
+  E -->|NO_DATA| I[no_data]
+  H --> J[finish]
+  I --> J
+  J --> K[End setelah enam entity sukses]
+  C -. command simulasi SSH .-> L[2 server_checker.py di checker-server]
+  L --> M[CSV staging dan history JSON]
+  M -. baca exact JSON .-> D
 ```
 
 ## 6. Project Objective
@@ -57,78 +74,191 @@ dipublikasikan ke host. UI hanya bind ke loopback host.
 
 ## 8. Technical Architecture
 
-Service `postgres` menyimpan metadata dalam named volume khusus project.
-`airflow-init` melakukan migrasi dan menyiapkan akun demo. `airflow-api-server`
-melayani UI dan execution API, `airflow-scheduler` menjalankan LocalExecutor,
-dan `airflow-dag-processor` membaca definisi DAG. Tidak diperlukan Celery worker,
-Redis, maupun triggerer karena tidak ada deferrable task.
+| Service | Peran |
+|---|---|
+| postgres | Metadata Airflow dalam named volume project |
+| airflow-init | Migrasi, akun demo, dan permission direktori |
+| airflow-api-server | UI dan execution API |
+| airflow-scheduler | LocalExecutor untuk task orchestration |
+| airflow-dag-processor | Membaca definisi DAG |
+| checker-server | Server sumber simulasi, menjalankan checker dan worker |
 
-Bind mount `staging`, `l1`, `working`, dan `logs` dapat diakses host dan container,
-serta bertahan setelah restart atau `docker compose down`. Folder `dags`,
-`scripts`, dan `tests` di-mount read-only. `PYTHONPATH=/opt/airflow` memungkinkan
-import `scripts`. `working/<hash-run-id>/<source>/<entity>/` menampung file unik;
-dataset tidak masuk XCom. Dependency dipasang saat image build, bukan saat DAG run.
+Airflow scheduler/API/DAG processor tidak me-mount staging, L1, atau working.
+Checker-server me-mount folder host tersebut ke `/srv/checker`. Init juga
+me-mount data untuk menyiapkan permission. Data tetap tersedia setelah restart/down.
 
-Referensi versi dan konfigurasi: [Airflow releases](https://airflow.apache.org/docs/apache-airflow/stable/release_notes.html),
-[configuration](https://airflow.apache.org/docs/apache-airflow/3.4.0/configurations-ref.html),
-[execution API](https://airflow.apache.org/docs/apache-airflow/stable/administration-and-deployment/web-stack.html).
-Operator menggunakan `airflow.providers.standard`, DAG/TaskGroup menggunakan
-`airflow.sdk`. Base image sudah memasang Airflow beserta provider standar;
-Dockerfile mempertahankan versi Airflow saat memasang dependency project.
+Komunikasi memakai **HTTP privat sebagai simulasi SSH**, bukan SSH sungguhan.
+`simulation/remote_client.py` mengirim command; `simulation/server.py` menjalankan
+checker/worker sebagai proses Python terpisah atau membaca JSON. Port server tidak
+dipublikasikan ke host. Simulator ditujukan untuk network Compose lokal dipercaya.
+Komentar SIMULASI SSH menandai titik penggantian ke SSH execute/SFTP pada produksi.
+
+Folder `dags`, `scripts`, `simulation`, dan `tests` di-mount read-only.
+`PYTHONPATH=/opt/airflow` memungkinkan import package. Dependency dipasang saat
+build, bukan di DAG run. Transform/save/cleanup juga dieksekusi pada server sumber.
+Tidak ada DataFrame/isi dataset di XCom; hanya metadata dan path.
 
 ## 9. Project Structure
 
 ```text
-poc-no-data-handling/
-├── dags/no_data_handling.py
-├── scripts/
-│   ├── __init__.py
-│   ├── generate_dummy_data.py
-│   ├── transformation.py
-│   └── demo_cleanup_change.py
-├── staging/
-│   ├── motorkux/{customer,sales,vehicle}.csv
-│   └── astranet/{dealer,inventory,transaction}.csv
-├── l1/{motorkux,astranet}/.gitkeep
-├── working/.gitkeep
-├── logs/.gitkeep
-├── tests/
-│   ├── test_no_data_handling.py
-│   ├── test_dag_integration.py
-│   ├── compose.readonly.yaml
-│   └── compose.permission.yaml
-├── Dockerfile
-├── docker-compose.yaml
-├── requirements.txt
-├── pytest.ini
-├── .env.example
-├── .gitignore
-├── .dockerignore
-└── README.md
+dags/
+  no_data_handling.py       # konfigurasi, fungsi task, pola pipeline, source/entity
+scripts/                   # kode yang dibutuhkan workflow
+  __init__.py
+  check_protocol.py        # identity, format JSON, validasi, keputusan branch
+  server_checker.py        # checker sisi server
+  server_worker.py         # pemanggilan transform/save/cleanup sisi server
+  transformation.py        # operasi CSV dan safe cleanup
+simulation/                # setup/demo lokal, bukan logic bisnis workflow
+  __init__.py
+  server.py                # server HTTP pengganti SSH
+  remote_client.py         # adapter komunikasi simulasi
+  generate_dummy_data.py    # persiapan dummy CSV dari Windows
+  demo_flow.py             # demo end-to-end tanpa Docker/Airflow
+staging/
+  motorkux/{customer,sales,vehicle}.csv
+  astranet/{dealer,inventory,transaction}.csv
+l1/{motorkux,astranet}/
+working/
+  check-results/<prefix>/<identity-hash>.json
+  demo-server/<uuid>/       # data/history terpisah untuk demo tanpa Docker
+logs/
+tests/
+  test_no_data_handling.py
+  test_remote_flow.py
+  test_dag_integration.py
+  compose.readonly.yaml
+  compose.permission.yaml
+Dockerfile
+docker-compose.yaml
+requirements.txt
+pytest.ini
+.env.example
+.gitignore
+.dockerignore
+README.md
 ```
+
+DAG PoC mengimpor adapter dari simulation agar dapat berjalan lokal. Produksi
+mengganti adapter itu dengan transport SSH; server HTTP, generator, dan demo tidak
+diperlukan. Helper lama demo_cleanup_change.py sudah dihapus, digantikan test TC14.
 
 ## 10. DAG Flow
 
 DAG ID `poc_no_data_handling`; manual schedule, catchup false, max active runs 1,
-timezone Asia/Jakarta, fixed start 2025-01-01, retries 0. Tags:
-`poc`, `branching`, `no-data-handling`.
+retries 0, start date 2025-01-01 Asia/Jakarta; tags poc, branching, no-data-handling.
+Total **56 task**: 9 per entity x 6, ditambah start dan end. Parallelism 6.
 
-`start` → dua source TaskGroup → tiga entity TaskGroup per source → `end`.
-Total 44 task: dua global dan tujuh per entity. Entity dapat berjalan paralel
-dengan batas parallelism 6. Tidak ada file staging yang dibaca saat DAG parsing.
+```text
+start -> [motorkux, astranet] -> end
+
+Setiap entity:
+prepare_check -> run_checker -> read_result -> branch
+                                               |-- transform -> save_to_l1 -> cleanup --|
+                                               |-- no_data ----------------------------|-> finish
+```
+
+**Urutan membaca kode:** buka `dags/no_data_handling.py`, yang memiliki empat
+bagian: konfigurasi DAG, fungsi task, `create_entity_pipeline()`, lalu source dan
+entity dalam `with dag:`. Pola operator ditulis sekali; keenam pemanggilan entity
+masih eksplisit tanpa for loop. Membuat pipeline hanya membuat definisi task,
+bukan langsung membaca CSV.
+
+| Urutan runtime | Fungsi/komponen | Yang terjadi |
+|---|---|---|
+| 1 | prepare_task -> check_protocol.prepare_check | Membuat identitas dan menyimpan return metadata ke XCom |
+| 2 | run_checker_task -> RemoteClient.command | Mengirim command run_checker ke server |
+| 3 | simulation.server.dispatch -> server_checker.run_checker | Menjalankan proses checker; inspect_data membaca CSV dan write_result menulis JSON atomic |
+| 4 | read_result_task -> RemoteClient.command -> validate_result | Server mengembalikan isi JSON; Airflow memvalidasi schema, identity dan status |
+| 5 | branch_task -> choose_branch | Membaca hasil valid dari XCom, mengembalikan fully qualified task ID |
+| 6a | process_task, save_task, cleanup_task -> server_worker | Cabang NEW_DATA diproses di server pemilik staging |
+| 6b | no_data_task | Cabang NO_DATA hanya mencatat alasan |
+| 7 | finish -> end | Gabung cabang, tunggu seluruh entity sukses |
+
+Nomor runtime di tabel berbeda dengan lima tahap konsep: script tahap 2
+baru dieksekusi ketika task tahap 3 memanggilnya.
+
+```mermaid
+sequenceDiagram
+    participant A as Airflow
+    participant X as XCom
+    participant C as RemoteClient
+    participant S as Server simulasi
+    participant K as Checker process
+    participant F as CSV dan JSON
+    A->>X: Prepare identity dan alamat hasil
+    A->>C: Run checker dengan identity
+    C->>S: Command melalui HTTP privat pengganti SSH
+    S->>K: Jalankan server_checker.py
+    K->>F: Baca staging, tulis JSON per attempt
+    K-->>S: Exit sukses atau gagal
+    S-->>A: Status command melalui client
+    A->>C: Minta JSON exact attempt
+    C->>S: Read mirip cat atau SFTP
+    S->>F: Baca JSON
+    F-->>A: Isi JSON melalui server dan client
+    A->>A: Validasi hasil
+    A->>X: Simpan hasil valid
+    A->>A: Branch memilih transform atau no_data
+```
+
+Diagram menunjukkan jalur normal. Kegagalan command menghentikan alur pada
+run_checker; JSON invalid menghentikan alur pada read_result.
+
+| Ingin memahami/mengubah | File |
+|---|---|
+| Source/entity, fungsi task, XCom, dan dependency | dags/no_data_handling.py |
+| Identity, penulisan JSON, validasi, keputusan cabang | scripts/check_protocol.py |
+| Pengecekan sumber dan history ERROR | scripts/server_checker.py |
+| Format CSV, transformasi dan safe cleanup | scripts/transformation.py |
+| Pemanggilan pemrosesan pada server | scripts/server_worker.py |
+| Titik penggantian adapter ke SSH sebenarnya | simulation/remote_client.py |
+| Setup server tiruan dan eksekusi proses | simulation/server.py |
 
 ## 11. Branching Mechanism
 
-`check_data` mengecek direktori dengan enumerasi, membaca bytes dan CSV dengan
-Pandas, memvalidasi kolom, lalu menentukan jumlah baris. Missing file pada
-direktori valid, file zero byte, dan header valid tanpa baris menghasilkan NO_DATA.
-File whitespace saja tidak dianggap header yang valid. Parser strict memeriksa
-kutip dan jumlah field agar CSV rusak tidak diam-diam diterima Pandas.
+| Kondisi | Hasil |
+|---|---|
+| CSV valid, ada record | JSON NEW_DATA; branch ke transform |
+| File input tidak ada pada direktori valid | JSON NO_DATA; branch ke no_data |
+| CSV zero byte atau header valid tanpa record | JSON NO_DATA; branch ke no_data |
+| Direktori tidak ada/permission denied | Checker gagal; JSON ERROR jika dapat ditulis |
+| CSV corrupt/schema salah | Checker gagal, bukan NO_DATA |
+| JSON hasil hilang/kosong/rusak/identity berbeda | read_result FAILED |
+| Status tidak dikenal/ERROR saat validasi | read_result FAILED |
 
-Return branch selalu fully qualified, misalnya `motorkux.sales.transform` atau
-`motorkux.sales.no_data`. Metadata availability disimpan dengan XCom key
-`availability`. Task lain hanya mengirim path, count, schema, dan fingerprint;
-tidak ada DataFrame atau isi CSV di XCom.
+Internal inspect_data memakai AVAILABLE; checker mengubahnya menjadi NEW_DATA
+pada kontrak JSON. Branch mengembalikan ID seperti motorkux.sales.transform atau
+motorkux.sales.no_data. Semua metadata task memakai return XCom, bukan key
+availability lama. Metadata kecil mencakup path/count/fingerprint, bukan dataset.
+
+### Lokasi history JSON
+
+Pada host, relatif terhadap root project:
+
+```text
+working/check-results/<prefix>/<identity-hash>.json
+```
+
+Di checker-server:
+
+```text
+/srv/checker/working/check-results/<prefix>/<identity-hash>.json
+```
+
+Buka task `prepare_check` -> XCom -> `return_value`, cari `result_file`.
+Gabungkan `working/check-results/` dengan nilai tersebut untuk menemukan file.
+JSON berisi schema_version, dag_id, run_id, source, entity, attempt_id, checked_at,
+status, reason, dan metadata. Cleanup tidak menghapus history ini.
+
+Untuk demo tanpa Docker, lokasi berbeda:
+`working/demo-server/<uuid>/working/check-results/`.
+
+Identity hasil wajib sama dengan prepare; tidak ada fallback ke hasil lama.
+Output ditulis atomic dan history attempt existing tidak boleh ditimpa.
+**Untuk rerun checker, clear prepare_check beserta downstream atau buat DAG run
+baru.** Clear hanya run_checker tidak menghasilkan UUID baru; retries tetap 0.
+File input tidak ada bisa NO_DATA, tetapi JSON hasil checker tidak ada adalah error.
 
 ## 12. Trigger Rule Explanation
 
@@ -137,26 +267,26 @@ satu cabang SKIPPED; menolak FAILED maupun UPSTREAM_FAILED. Kegagalan check juga
 menjalar ke finish. `end` mempunyai enam finish sebagai upstream dan memakai
 `all_success`. Dengan demikian leaf task tidak menyamarkan actual failure.
 
-| Status | Makna |
-|---|---|
-| SUCCESS | Task selesai normal, termasuk no_data |
-| SKIPPED | Cabang tidak dipilih atau mengikuti upstream skipped |
-| FAILED | Task sendiri mengalami error |
-| UPSTREAM_FAILED | Task tidak dijalankan karena upstream gagal |
+| Status          | Makna                                                |
+| --------------- | ---------------------------------------------------- |
+| SUCCESS         | Task selesai normal, termasuk no_data                |
+| SKIPPED         | Cabang tidak dipilih atau mengikuti upstream skipped |
+| FAILED          | Task sendiri mengalami error                         |
+| UPSTREAM_FAILED | Task tidak dijalankan karena upstream gagal          |
 
 ## 13. Dataset Description
 
 Semua record fiktif, seed default 42, tanggal tetap, email `example.invalid`, nomor
 telepon berupa penanda DUMMY. Tidak memakai identitas orang atau perusahaan nyata.
 
-| Source | Entity | Baris | Kolom |
-|---|---|---:|---|
-| motorkux | customer | 100 | customer_id, customer_name, email, phone_number, city, registration_date |
-| motorkux | sales | 500 | sales_id, customer_id, vehicle_id, dealer_id, sales_date, quantity, unit_price |
-| motorkux | vehicle | 30 | vehicle_id, vehicle_name, vehicle_type, brand, production_year, price |
-| astranet | dealer | 20 | dealer_id, dealer_name, city, province, status |
-| astranet | inventory | 300 | inventory_id, dealer_id, vehicle_id, snapshot_date, stock_qty, minimum_stock |
-| astranet | transaction | 500 | transaction_id, dealer_id, customer_id, transaction_date, transaction_type, amount |
+| Source   | Entity      | Baris | Kolom                                                                              |
+| -------- | ----------- | ----: | ---------------------------------------------------------------------------------- |
+| motorkux | customer    |   100 | customer_id, customer_name, email, phone_number, city, registration_date           |
+| motorkux | sales       |   500 | sales_id, customer_id, vehicle_id, dealer_id, sales_date, quantity, unit_price     |
+| motorkux | vehicle     |    30 | vehicle_id, vehicle_name, vehicle_type, brand, production_year, price              |
+| astranet | dealer      |    20 | dealer_id, dealer_name, city, province, status                                     |
+| astranet | inventory   |   300 | inventory_id, dealer_id, vehicle_id, snapshot_date, stock_qty, minimum_stock       |
+| astranet | transaction |   500 | transaction_id, dealer_id, customer_id, transaction_date, transaction_type, amount |
 
 Foreign ID memakai domain customer/vehicle/dealer yang sama. Transformasi trim
 string, normalisasi kolom snake_case, deduplikasi, menambah `processed_at` UTC dan
@@ -200,23 +330,41 @@ python -m venv .venv
 .\.venv\Scripts\python -m pytest -q -m "not integration"
 ```
 
+### Upgrade dan error import simulation
+
+Setelah memindahkan file atau mengubah mount Compose, terapkan konfigurasi baru:
+
+```powershell
+docker compose up -d --build
+```
+
+Restart saja tidak menerapkan perubahan volume mount. Jika UI menampilkan
+`ModuleNotFoundError: No module named 'simulation'`, cek setelah up selesai:
+
+```powershell
+docker compose exec airflow-dag-processor python -c "import simulation; print(simulation.__file__)"
+```
+
+Hasil seharusnya `/opt/airflow/simulation/__init__.py`. Tunggu DAG processor
+membaca ulang, refresh UI, lalu cek `airflow dags list-import-errors`.
+
 ## 15. Generate Dummy Data
 
-Dataset awal sudah tersedia. Persiapan data dilakukan menggunakan **Python di
+Siapkan dataset menggunakan generator berikut. Persiapan data dilakukan menggunakan **Python di
 Windows**, dari root project, tanpa perlu menjalankan generator di container.
 Pastikan dependency lokal sudah dipasang seperti bagian 14. Generator tidak pernah
 dijalankan otomatis oleh DAG. Siapkan batch saat tidak ada DAG run aktif:
 
 ```powershell
-python scripts/generate_dummy_data.py --scenario all_data --reset
+python -m simulation.generate_dummy_data --scenario all_data --reset
 ```
 
 Jika menggunakan virtual environment opsional, ganti `python` pada command
 generator dengan `.\.venv\Scripts\python`.
 
 Command ini **hanya membuat CSV di folder staging, belum menjalankan DAG**.
-Folder tersebut di-mount ke container sehingga Airflow dapat membaca file yang
-sama. Setelah generator selesai, trigger `poc_no_data_handling` melalui UI pada
+Folder tersebut di-mount ke checker-server; Airflow meminta server memeriksanya
+melalui adapter simulasi. Setelah generator selesai, trigger `poc_no_data_handling` melalui UI pada
 http://localhost:18088 (lihat bagian 17). Persiapan data di host tidak mengubah
 kebutuhan izin container untuk membaca staging dan menghapus input saat cleanup.
 
@@ -255,12 +403,23 @@ mengulang command Python tidak melewati pembatasan Windows. Tidak perlu mengubah
 permission seluruh drive atau memberikan Full Control. Setelah permission benar,
 ulangi generator lokal lalu trigger DAG melalui UI.
 
+### Demo lima tahap tanpa Docker/Airflow
+
+```powershell
+python -m simulation.demo_flow --scenario all_data
+python -m simulation.demo_flow --scenario all_empty
+```
+
+Demo memakai server HTTP loopback dan child process sungguhan. Data terisolasi di
+working/demo-server/<uuid>; staging utama tidak diubah. History/L1 dipertahankan.
+Ini integration simulator, bukan eksekusi DAG scheduler Airflow.
+
 ## 16. Start Airflow
 
 ```powershell
 docker compose up -d
 docker compose ps
-docker compose logs --tail 80 airflow-init airflow-api-server airflow-scheduler airflow-dag-processor
+docker compose logs --tail 80 checker-server airflow-init airflow-api-server airflow-scheduler airflow-dag-processor
 ```
 
 Init harus exit 0. Database healthy sebelum init; scheduler menunggu init dan API
@@ -289,134 +448,120 @@ docker compose exec airflow-scheduler airflow tasks states-for-dag-run poc_no_da
 
 ## 18. Testing Scenarios
 
-Untuk tiap skenario biasa, jalankan generator dengan Python lokal di Windows
-menggunakan nama scenario dari tabel, lalu trigger DAG di Airflow seperti bagian 17
-dan tunggu selesai. `--reset` adalah persetujuan
-eksplisit untuk mengganti enam input dummy, termasuk input gagal dari demo sebelumnya.
+Siapkan scenario dari Windows, trigger DAG melalui UI/CLI, dan tunggu selesai
+sebelum mengubah input. Generator hanya menyiapkan data, tidak men-trigger DAG.
 
 ```powershell
-python scripts/generate_dummy_data.py --scenario all_data --reset
+python -m simulation.generate_dummy_data --scenario all_data --reset
 ```
 
 | ID | Scenario / langkah | Expected DAG |
 |---|---|---|
-| TC01 | `all_data` | SUCCESS |
-| TC02 | `motorkux_empty` | SUCCESS |
-| TC03 | `astranet_empty` | SUCCESS |
-| TC04 | `all_empty` | SUCCESS |
-| TC05 | `partial_data` (customer dan inventory missing) | SUCCESS |
-| TC06 | `header_only` (semua entity) | SUCCESS |
-| TC07 | `zero_byte` (semua entity) | SUCCESS |
-| TC08 | `corrupt_data` (kutip sales tidak ditutup) | FAILED |
-| TC09 | `invalid_schema` (email customer hilang) | FAILED |
-| TC10 | `transformation_error` (quantity bukan angka) | FAILED |
-| TC11 | L1 read-only, langkah di bawah | FAILED |
-| TC12 | Setelah TC01, trigger lagi tanpa generator | SUCCESS |
-| TC13 | Dedicated staging permission fixture di bawah | FAILED |
-| TC14 | Helper mengubah input setelah save; langkah di bawah | FAILED bila terjadi di DAG; helper membuktikan guard |
+| TC01 | all_data | SUCCESS |
+| TC02 | motorkux_empty | SUCCESS |
+| TC03 | astranet_empty | SUCCESS |
+| TC04 | all_empty | SUCCESS |
+| TC05 | partial_data (customer dan inventory missing) | SUCCESS |
+| TC06 | header_only | SUCCESS |
+| TC07 | zero_byte | SUCCESS |
+| TC08 | corrupt_data | FAILED pada run_checker |
+| TC09 | invalid_schema | FAILED pada run_checker |
+| TC10 | transformation_error | FAILED pada transform |
+| TC11 | L1 read-only override | FAILED pada save_to_l1 |
+| TC12 | Setelah TC01 trigger lagi tanpa generator | SUCCESS |
+| TC13 | Permission fixture server | FAILED pada run_checker |
+| TC14 | Staging berubah sebelum cleanup | FAILED pada cleanup |
 
-Urutan demo utama: TC01 → TC12 → TC05 → TC04 → TC06 → TC07 → TC08 → TC09 → TC10.
-TC02/03 menunjukkan satu source penuh dilewati. Setelah tiap error, investigasi log
-sebelum reset. Untuk TC04/06/07, bandingkan hash L1 sebelum/sesudah menggunakan
-`Get-ChildItem l1 -Recurse -Filter *.csv | Get-FileHash` dan pastikan sama.
+Urutan demo: TC01 -> TC12 -> TC05 -> TC04 -> TC08 -> TC10.
+Untuk no data, bandingkan hash L1 sebelum/sesudah:
+`Get-ChildItem l1 -Recurse -Filter *.csv | Get-FileHash`.
 
-### TC11: L1 write error tanpa mengubah permission host
+### TC11: L1 write error
 
-Pastikan tidak ada run aktif. Mount override hanya mengubah L1 scheduler menjadi
-read-only; LocalExecutor menjalankan task di scheduler. L1 existing tidak dihapus:
+Tidak ada run aktif; siapkan all_data, kemudian ubah mount hanya checker-server:
 
 ```powershell
-python scripts/generate_dummy_data.py --scenario all_data --reset
-docker compose -f docker-compose.yaml -f tests/compose.readonly.yaml up -d airflow-scheduler
+docker compose -f docker-compose.yaml -f tests/compose.readonly.yaml up -d checker-server
 docker compose exec airflow-scheduler airflow dags trigger poc_no_data_handling
 ```
 
-Tunggu FAILED. Check/transform SUCCESS, save FAILED, cleanup UPSTREAM_FAILED,
-staging tetap ada. Pulihkan mount dengan `docker compose up -d airflow-scheduler`.
-
-### TC13: permission denied pada fixture privat container
-
-Windows bind mount tidak selalu mematuhi chmod Linux. Karena itu gunakan folder
-`/tmp` privat container dan override POC_ROOT hanya pada scheduler:
+Tunggu FAILED; input tetap ada, cleanup tidak berjalan. Pulihkan setelah run selesai:
 
 ```powershell
-docker compose -f docker-compose.yaml -f tests/compose.permission.yaml up -d airflow-scheduler
-docker compose exec --user 0 airflow-scheduler bash -ec 'mkdir -p /tmp/poc-permission-case/staging/motorkux /tmp/poc-permission-case/staging/astranet; chmod 755 /tmp/poc-permission-case /tmp/poc-permission-case/staging /tmp/poc-permission-case/staging/astranet; chmod 000 /tmp/poc-permission-case/staging/motorkux'
+docker compose up -d checker-server
+```
+
+### TC13: permission denied di server simulasi
+
+Gunakan fixture /tmp privat container, bukan chmod staging Windows:
+
+```powershell
+docker compose -f docker-compose.yaml -f tests/compose.permission.yaml up -d checker-server
+docker compose exec --user 0 checker-server bash -ec 'mkdir -p /tmp/poc-permission-case/staging/motorkux /tmp/poc-permission-case/staging/astranet; chmod 755 /tmp/poc-permission-case /tmp/poc-permission-case/staging /tmp/poc-permission-case/staging/astranet; chmod 000 /tmp/poc-permission-case/staging/motorkux'
 docker compose exec airflow-scheduler airflow dags trigger poc_no_data_handling
 ```
 
-Tunggu FAILED pada check_data MotorkuX; tidak ada permission host diubah. Pulihkan
-dengan `docker compose up -d airflow-scheduler`, yang membuat ulang container karena
-environment berubah. Fixture /tmp lama ikut hilang bersama container lama.
-Direktori tidak ada juga dicakup unit test dan menghasilkan FileNotFoundError.
+Tunggu run_checker MotorkuX FAILED. Pulihkan dengan `docker compose up -d checker-server`.
+Environment POC_SERVER_ROOT kembali normal dan container fixture diganti.
 
-### TC14: perubahan staging setelah disimpan
-
-Pengujian deterministik fungsi cleanup, memakai TemporaryDirectory terpisah:
+### TC14: perubahan staging setelah save
 
 ```powershell
-python -m scripts.demo_cleanup_change
-python -m pytest -q tests/test_no_data_handling.py -k changed
+python -m pytest -q tests/test_remote_flow.py -k remote_cleanup_rejects_changed_staging
 ```
 
-Helper menyiapkan data, check → transform → save → mengubah staging → cleanup;
-RuntimeError wajib terjadi dan input wajib tetap ada. Ini **bukan** pengujian DAG
-run. Di DAG, exception yang sama tidak ditangkap sehingga cleanup FAILED dan end
-UPSTREAM_FAILED. Reproduksi race pada scheduler belum diotomasi; jangan mengklaim
-TC14 sudah dijalankan di Airflow hanya berdasarkan helper/unit test.
+Test memakai direktori temporer dan command worker server: check, transform,
+save, ubah staging, lalu cleanup wajib gagal. Input dan L1 tetap ada.
+Ini bukan pengujian race scheduler Airflow.
 
-### Unit test dan integration test Airflow
+### Unit, integration simulator, dan integration Airflow
 
 ```powershell
 python -m pytest -q -m "not integration"
+python -m pytest -q tests/test_remote_flow.py
 docker compose exec airflow-scheduler python -m pytest -q -m integration
 docker compose exec airflow-scheduler airflow dags list-import-errors
 ```
 
-Test integration memerlukan Airflow; memeriksa import, 44 task, dependency, dan
-trigger rules. Test ini belum membuktikan scheduler mengeksekusi DAG. Bukti eksekusi
-harus berupa DAG run dan task states dari langkah 17–18, beserta isi filesystem.
-Unit test memakai direktori temporer; tidak mengubah enam dataset awal.
+Test remote_flow benar-benar memakai HTTP lokal dan subprocess server. Marker
+integration memeriksa import Airflow, 56 task, dependency dan trigger rule, bukan
+menjalankan scheduler DAG. Eksekusi DAG harus dibuktikan melalui run/task states
+serta filesystem. Test menggunakan direktori temporer, bukan staging utama.
 
 ## 19. Expected Results
 
-| Task | Batch tersedia | No data | Transform error |
-|---|---|---|---|
-| check_data | SUCCESS | SUCCESS | SUCCESS |
-| transform | SUCCESS | SKIPPED | FAILED |
-| save_to_l1 | SUCCESS | SKIPPED | UPSTREAM_FAILED |
-| cleanup | SUCCESS | SKIPPED | UPSTREAM_FAILED |
-| no_data | SKIPPED | SUCCESS | SKIPPED |
-| finish | SUCCESS | SUCCESS | UPSTREAM_FAILED |
-| DAG | SUCCESS | SUCCESS | FAILED |
+| Task | Ada data | No data | Checker gagal | Transform gagal |
+|---|---|---|---|---|
+| prepare_check | SUCCESS | SUCCESS | SUCCESS | SUCCESS |
+| run_checker | SUCCESS | SUCCESS | FAILED | SUCCESS |
+| read_result | SUCCESS | SUCCESS | UPSTREAM_FAILED | SUCCESS |
+| branch | SUCCESS | SUCCESS | UPSTREAM_FAILED | SUCCESS |
+| transform | SUCCESS | SKIPPED | UPSTREAM_FAILED | FAILED |
+| save_to_l1 | SUCCESS | SKIPPED | UPSTREAM_FAILED | UPSTREAM_FAILED |
+| cleanup | SUCCESS | SKIPPED | UPSTREAM_FAILED | UPSTREAM_FAILED |
+| no_data | SKIPPED | SUCCESS | UPSTREAM_FAILED | SKIPPED |
+| finish | SUCCESS | SUCCESS | UPSTREAM_FAILED | UPSTREAM_FAILED |
+| DAG | SUCCESS | SUCCESS | FAILED | FAILED |
 
-Untuk schema/corrupt/permission error, check_data sendiri FAILED. Entity lain tetap
-dapat menyelesaikan pekerjaannya. Zero byte dan header-only tidak dihapus karena
-cleanup dilewati. Existing L1 tidak disentuh pada semua jalur NO_DATA.
+CSV no-data tidak mengubah L1 existing dan tidak menjalankan cleanup. Checker
+error menulis history ERROR jika memungkinkan lalu exit nonzero. JSON invalid
+menyebabkan read_result FAILED, branch dan task downstream tidak dijalankan.
 
-### Hasil aktual pada environment implementasi
+### Hasil verifikasi yang sudah dijalankan pada sesi implementasi
 
-- Python host 3.11.7, Pandas 2.2.3, pytest 7.4.0 yang sudah tersedia.
-- `python -m compileall -q dags scripts tests`: berhasil.
-- `python -m pytest -q -m "not integration"`: **30 passed, 1 deselected**.
-- `python -m pytest -q`: **30 passed, 1 skipped**; Airflow tidak terpasang di host.
-- Generator `all_data`: berhasil; 100/500/30/20/300/500 rows.
-- `docker compose config --quiet`: berhasil (exit 0), ada warning akses Docker config.
-- Kedua konfigurasi gabungan override read-only dan permission juga lolos `config --quiet`.
-- `python -m scripts.demo_cleanup_change`: berhasil membuktikan perubahan staging
-  menyebabkan RuntimeError dan input tetap ada; bukan bukti eksekusi DAG.
-- Pada pemeriksaan awal, `docker version` tidak menemukan daemon pipe.
-- Percobaan awal `docker compose build` gagal sebelum build karena akses
-  `C:\Users\USER\.docker\buildx\instances` ditolak.
-- Pemeriksaan Docker berikutnya dari sesi agent ditolak oleh izin akses daemon;
-  hal ini tidak membuktikan Docker Desktop pada terminal pengguna tidak berjalan.
-- Setelah perbaikan ACL Windows pada staging, generator lokal `all_data --reset`
-  berhasil dijalankan lagi untuk keenam entity. Izin L1 dan working juga diperbaiki.
-  Perubahan izin pada subfolder `logs/dag_processor` masih ditolak pada pemeriksaan
-  tersebut; hal ini tidak menghalangi generator lokal.
-- Pengguna mengonfirmasi alur terbaru sudah dapat dijalankan. Sesi agent belum
-  memverifikasi langsung UI login, DAG import, maupun status DAG run, sehingga
-  hasil tersebut tidak diklaim sebagai integration test yang telah lulus.
+- Host: Python 3.11.7, Pandas 2.2.3, pytest 7.4.0 yang sudah tersedia.
+- Pengujian setelah pemisahan simulation: **44 passed, 1 skipped**. Skipped adalah
+  test import Airflow karena Airflow tidak terpasang di host.
+- Syntax modul dan konfigurasi Compose utama serta dua override lolos validasi.
+- Demo all_data: enam cabang transform dan enam cleanup sukses; all_empty: enam
+  cabang no-data; corrupt_data: exit gagal sesuai harapan, lima entity lain selesai.
+- Pengujian lokal tersebut bukan bukti eksekusi scheduler. Akses Docker daemon
+  dari sesi agent ditolak; import/UI/run versi terbaru belum diverifikasi langsung
+  oleh agent. Pengguna sudah dapat melihat history pada working/check-results.
+- Perbaikan ACL staging/L1/working pada workspace sebelumnya memungkinkan generator
+  lokal berjalan. Tidak perlu mengulang perubahan izin jika sudah berfungsi.
+
+Perubahan README ini tidak menjalankan ulang DAG atau pengujian tersebut.
 
 ## 20. Acceptance Criteria
 
@@ -430,13 +575,14 @@ Checklist demonstrasi berikut harus diisi dari eksekusi Docker, bukan unit test 
 - [ ] TC12 rerun setelah cleanup SUCCESS.
 - [ ] TC14 guard gagal ketika staging berubah, input tetap tersedia.
 - [ ] Log menunjukkan run ID, source/entity, paths, counts, branch, dan error.
-- [x] Unit test fungsi berhasil dijalankan pada host.
-- [x] Syntax, dataset awal, dan Compose configuration divalidasi.
+- [X] Unit test fungsi berhasil dijalankan pada host.
+- [X] Syntax, dataset awal, dan Compose configuration divalidasi.
 - [ ] Seluruh langkah README direproduksi di Docker Desktop.
 
 ## 21. Error Handling
 
-Hanya FileNotFoundError untuk file entity di direktori valid yang menjadi NO_DATA.
+Pada checker server, hanya FileNotFoundError untuk file input entity di direktori
+valid yang menjadi NO_DATA. JSON hasil checker hilang tetap merupakan error.
 PermissionError, UnicodeError, csv.Error, schema salah, numeric conversion, file
 berubah, dan write error tetap raise. Airflow mencatat traceback lengkap beserta
 run/task context. Log operasi menggunakan Python logging dengan run_id, source,
@@ -469,10 +615,13 @@ Fingerprint mendeteksi perubahan sampai pemeriksaan terakhir sebelum unlink.
 Tidak ada lock terdistribusi; producer harus berhenti menulis saat batch diproses.
 Perubahan sangat dekat antara verifikasi dan unlink tetap merupakan race filesystem.
 Max active runs 1 mencegah dua run DAG bersaing, tetapi tidak mengunci writer eksternal.
-Rerun task manual setelah cleanup sukses memerlukan regenerasi batch. Apabila
+Rerun pemrosesan setelah cleanup memerlukan batch baru; untuk check baru, clear
+prepare_check beserta downstream atau buat DAG run baru. Apabila
 validasi setelah replace gagal, staging tetap disimpan tetapi L1 mungkin sudah baru.
 Working file dari task gagal sengaja dipertahankan; tidak ada retention otomatis.
-Compose, secret demo, dan SimpleAuthManager ditujukan untuk development lokal.
+History JSON belum memiliki retention. HTTP simulasi bukan SSH dan tidak
+menguji autentikasi SSH/network produksi. Compose, secret demo, dan
+SimpleAuthManager ditujukan untuk development lokal.
 
 ## 24. Future Improvements
 
