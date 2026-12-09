@@ -1,0 +1,9 @@
+.git
+.venv
+.env
+staging
+l1
+working
+logs
+__pycache__
+.pytest_cache

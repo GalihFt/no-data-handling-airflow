@@ -1,0 +1,5 @@
+# Scope: only this project's scheduler, where LocalExecutor tasks execute.
+services:
+  airflow-scheduler:
+    volumes:
+      - ./l1:/opt/airflow/l1:ro

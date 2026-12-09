@@ -1,0 +1,110 @@
+name: poc-no-data-handling
+
+x-airflow-common: &airflow-common
+  build: .
+  user: "${AIRFLOW_UID:-50000}:0"
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Jakarta
+    AIRFLOW__CORE__PARALLELISM: "6"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api-server:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${POC_JWT_SECRET:-local-poc-only-change-this-secret-32-characters}
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/auth/passwords.json
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    PYTHONPATH: /opt/airflow
+    POC_ROOT: /opt/airflow
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - ./scripts:/opt/airflow/scripts:ro
+    - ./staging:/opt/airflow/staging
+    - ./l1:/opt/airflow/l1
+    - ./working:/opt/airflow/working
+    - ./logs:/opt/airflow/logs
+    - ./tests:/opt/airflow/tests:ro
+    - ./pytest.ini:/opt/airflow/pytest.ini:ro
+    - airflow-auth:/opt/airflow/auth
+  depends_on: &airflow-depends
+    postgres:
+      condition: service_healthy
+    airflow-init:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  airflow-init:
+    <<: *airflow-common
+    user: "0:0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *airflow-env
+      POC_ADMIN_PASSWORD: ${POC_ADMIN_PASSWORD:-airflow-demo}
+      POC_AIRFLOW_UID: ${AIRFLOW_UID:-50000}
+    entrypoint: /bin/bash
+    command:
+      - -ec
+      - |
+        mkdir -p /opt/airflow/auth /opt/airflow/logs /opt/airflow/working /opt/airflow/staging/motorkux /opt/airflow/staging/astranet /opt/airflow/l1/motorkux /opt/airflow/l1/astranet
+        python -c 'import json, os; from pathlib import Path; p=Path("/opt/airflow/auth/passwords.json"); p.write_text(json.dumps({"admin": os.environ["POC_ADMIN_PASSWORD"]})); p.chmod(0o600); os.chown(p, int(os.environ["POC_AIRFLOW_UID"]), 0)'
+        chown "$${POC_AIRFLOW_UID}:0" /opt/airflow/auth /opt/airflow/logs /opt/airflow/working /opt/airflow/staging /opt/airflow/staging/motorkux /opt/airflow/staging/astranet /opt/airflow/l1 /opt/airflow/l1/motorkux /opt/airflow/l1/astranet
+        exec /entrypoint airflow db migrate
+
+  airflow-api-server:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "127.0.0.1:18088:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 30s
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    depends_on:
+      <<: *airflow-depends
+      airflow-api-server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    restart: unless-stopped
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 20s
+      timeout: 15s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  airflow-auth:
