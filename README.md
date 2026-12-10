@@ -6,18 +6,20 @@ PoC lokal untuk membuktikan bahwa batch kosong bukan kegagalan. Airflow meminta
 server sumber menjalankan checker, menulis history JSON, lalu membaca dan
 memvalidasi hasil sebelum memilih proses atau skip. Enam entity independen.
 
-**Lima tahap yang menjadi aturan PoC:**
+**Satu task `check_data` per entity**, dengan lima tahap internal berikut (terlihat di log):
 
 | Tahap | Komponen | Tanggung jawab |
 |---|---|---|
-| 1. PREPARE | Task prepare_check | Membuat identity, UUID attempt, dan alamat hasil |
+| 1. PREPARE | Di dalam check_data | Membuat identity, UUID attempt, dan alamat hasil |
 | 2. CHECKER SERVER | scripts/server_checker.py | Memeriksa staging, menulis JSON, exit sukses/gagal |
-| 3. RUN SERVER | Task run_checker | Memanggil script tahap 2 pada server simulasi |
-| 4. READ + VALIDATE | Task read_result | Membaca JSON exact attempt dan memvalidasi hasil |
-| 5. BRANCH | Task branch | Memilih transform atau no_data |
+| 3. RUN SERVER | Di dalam check_data | Memanggil script tahap 2 pada server simulasi |
+| 4. READ + VALIDATE | Di dalam check_data | Membaca JSON exact attempt dan memvalidasi hasil |
+| 5. BRANCH | Di dalam check_data | Memilih transform atau no_data |
 
-Tahap 2 adalah script yang disiapkan pada server, bukan kotak task tambahan.
-Saat runtime tahap 3 menjalankan script tahap 2 dan menunggu sampai selesai.
+Tahap 2 tetap berupa script server. Prepare, pemanggilan checker, pembacaan/validasi
+JSON, dan keputusan cabang dijalankan oleh satu BranchPythonOperator check_data.
+Hasil check disimpan dalam satu JSON tetap per entity dan ditimpa setiap pengecekan.
+Identitas run/attempt tetap diverifikasi sebelum hasil dipakai.
 
 ## 2. Background
 
@@ -44,20 +46,17 @@ akan menutupi error yang sebenarnya.
 
 ```mermaid
 flowchart TD
-  A[Start] --> B[1 prepare_check]
-  B --> C[3 run_checker]
-  C --> D[4 read_result dan validasi]
-  D --> E[5 branch]
-  E -->|NEW_DATA| F[transform]
-  F --> G[save_to_l1]
-  G --> H[cleanup]
-  E -->|NO_DATA| I[no_data]
-  H --> J[finish]
-  I --> J
-  J --> K[End setelah enam entity sukses]
-  C -. command simulasi SSH .-> L[2 server_checker.py di checker-server]
-  L --> M[CSV staging dan history JSON]
-  M -. baca exact JSON .-> D
+  A[Start] --> B[check_data: prepare, run, read, branch]
+  B -->|NEW_DATA| C[transform]
+  C --> D[save_to_l1]
+  D --> E[cleanup]
+  B -->|NO_DATA| F[no_data]
+  E --> G[finish]
+  F --> G
+  G --> H[End setelah enam entity sukses]
+  B -. command simulasi SSH .-> I[server_checker.py]
+  I --> J[CSV staging dan JSON history]
+  J -. read exact attempt .-> B
 ```
 
 ## 6. Project Objective
@@ -115,13 +114,14 @@ simulation/                # setup/demo lokal, bukan logic bisnis workflow
   remote_client.py         # adapter komunikasi simulasi
   generate_dummy_data.py    # persiapan dummy CSV dari Windows
   demo_flow.py             # demo end-to-end tanpa Docker/Airflow
+  output/<uuid>/           # data/history demo; diabaikan Git
 staging/
   motorkux/{customer,sales,vehicle}.csv
   astranet/{dealer,inventory,transaction}.csv
 l1/{motorkux,astranet}/
 working/
-  check-results/<prefix>/<identity-hash>.json
-  demo-server/<uuid>/       # data/history terpisah untuk demo tanpa Docker
+  checks/<source>_<entity>.json    # hasil terbaru; ditimpa setiap check
+  temp/<run-id-aman>/<source>/<entity>/  # temporary CSV; folder kosong dipangkas
 logs/
 tests/
   test_no_data_handling.py
@@ -145,75 +145,73 @@ diperlukan. Helper lama demo_cleanup_change.py sudah dihapus, digantikan test TC
 
 ## 10. DAG Flow
 
-DAG ID `poc_no_data_handling`; manual schedule, catchup false, max active runs 1,
-retries 0, start date 2025-01-01 Asia/Jakarta; tags poc, branching, no-data-handling.
-Total **56 task**: 9 per entity x 6, ditambah start dan end. Parallelism 6.
+DAG ID poc_no_data_handling; manual schedule, catchup false, max active runs 1,
+retries 0, start date 2025-01-01 Asia/Jakarta. Total **38 task**: enam per entity
+x enam entity, ditambah start/end. Parallelism 6.
 
 ```text
 start -> [motorkux, astranet] -> end
 
 Setiap entity:
-prepare_check -> run_checker -> read_result -> branch
-                                               |-- transform -> save_to_l1 -> cleanup --|
-                                               |-- no_data ----------------------------|-> finish
+                    check_data
+                    /        \
+             transform      no_data
+                 |              |
+             save_to_l1          |
+                 |              |
+              cleanup           |
+                 \             /
+                     finish
 ```
 
-**Urutan membaca kode:** buka `dags/no_data_handling.py`, yang memiliki empat
-bagian: konfigurasi DAG, fungsi task, `create_entity_pipeline()`, lalu source dan
-entity dalam `with dag:`. Pola operator ditulis sekali; keenam pemanggilan entity
-masih eksplisit tanpa for loop. Membuat pipeline hanya membuat definisi task,
-bukan langsung membaca CSV.
+Buka dags/no_data_handling.py: konfigurasi DAG, fungsi task, pola entity yang
+ditulis sekali, lalu daftar enam source/entity secara eksplisit tanpa loop.
+**check_and_branch()** adalah fungsi tunggal yang menjalankan seluruh check:
 
-| Urutan runtime | Fungsi/komponen | Yang terjadi |
+| Tahap internal | Fungsi/komponen | Tugas |
 |---|---|---|
-| 1 | prepare_task -> check_protocol.prepare_check | Membuat identitas dan menyimpan return metadata ke XCom |
-| 2 | run_checker_task -> RemoteClient.command | Mengirim command run_checker ke server |
-| 3 | simulation.server.dispatch -> server_checker.run_checker | Menjalankan proses checker; inspect_data membaca CSV dan write_result menulis JSON atomic |
-| 4 | read_result_task -> RemoteClient.command -> validate_result | Server mengembalikan isi JSON; Airflow memvalidasi schema, identity dan status |
-| 5 | branch_task -> choose_branch | Membaca hasil valid dari XCom, mengembalikan fully qualified task ID |
-| 6a | process_task, save_task, cleanup_task -> server_worker | Cabang NEW_DATA diproses di server pemilik staging |
-| 6b | no_data_task | Cabang NO_DATA hanya mencatat alasan |
-| 7 | finish -> end | Gabung cabang, tunggu seluruh entity sukses |
+| 1. Prepare | check_protocol.prepare_check | UUID baru; simpan identity/result_file ke XCom check_attempt |
+| 2. Checker server | scripts/server_checker.py | Script pada server, memeriksa CSV dan menulis JSON |
+| 3. Run server | RemoteClient.command(run_checker) | Memanggil script tahap 2 dan menunggu exit |
+| 4. Read + validate | RemoteClient.command(read_result), validate_result | Baca exact JSON, cocokkan identity/status, simpan XCom check_result |
+| 5. Branch | choose_branch | Return task ID transform atau no_data |
 
-Nomor runtime di tabel berbeda dengan lima tahap konsep: script tahap 2
-baru dieksekusi ketika task tahap 3 memanggilnya.
+Urutan runtime di dalam task: prepare -> panggil checker (checker menulis JSON)
+-> baca/validasi hasil -> pilih cabang. Label tiap tahap ada di log check_data;
+log checker ada di checker-server. Airflow tidak menampilkan task prepare/run/read
+terpisah lagi. Transform dan no_data mengambil metadata dari check_result.
 
 ```mermaid
 sequenceDiagram
-    participant A as Airflow
+    participant A as check_data Airflow
     participant X as XCom
-    participant C as RemoteClient
-    participant S as Server simulasi
-    participant K as Checker process
-    participant F as CSV dan JSON
-    A->>X: Prepare identity dan alamat hasil
-    A->>C: Run checker dengan identity
-    C->>S: Command melalui HTTP privat pengganti SSH
-    S->>K: Jalankan server_checker.py
-    K->>F: Baca staging, tulis JSON per attempt
-    K-->>S: Exit sukses atau gagal
-    S-->>A: Status command melalui client
-    A->>C: Minta JSON exact attempt
-    C->>S: Read mirip cat atau SFTP
+    participant S as Server melalui adapter simulasi
+    participant F as CSV dan JSON server
+    A->>X: Simpan check_attempt baru
+    A->>S: Jalankan checker dengan identity
+    S->>F: Periksa CSV dan tulis JSON atomic
+    S-->>A: Exit sukses atau gagal
+    A->>S: Baca JSON exact attempt
     S->>F: Baca JSON
-    F-->>A: Isi JSON melalui server dan client
-    A->>A: Validasi hasil
-    A->>X: Simpan hasil valid
-    A->>A: Branch memilih transform atau no_data
+    S-->>A: Isi JSON
+    A->>A: Validasi identity dan status
+    A->>X: Simpan check_result
+    A->>A: Return transform atau no_data
 ```
 
-Diagram menunjukkan jalur normal. Kegagalan command menghentikan alur pada
-run_checker; JSON invalid menghentikan alur pada read_result.
+Error execute, JSON hilang/rusak, atau identity berbeda menggagalkan check_data.
+Tidak ada fallback ke NO_DATA. Retry/clear check_data menjalankan ulang seluruh
+rangkaian dan membuat UUID baru, sehingga hasil attempt lama tidak dipakai.
 
 | Ingin memahami/mengubah | File |
 |---|---|
-| Source/entity, fungsi task, XCom, dan dependency | dags/no_data_handling.py |
-| Identity, penulisan JSON, validasi, keputusan cabang | scripts/check_protocol.py |
+| Fungsi check_and_branch, XCom, task dan dependency | dags/no_data_handling.py |
+| Identitas, JSON, validasi dan keputusan cabang | scripts/check_protocol.py |
 | Pengecekan sumber dan history ERROR | scripts/server_checker.py |
-| Format CSV, transformasi dan safe cleanup | scripts/transformation.py |
-| Pemanggilan pemrosesan pada server | scripts/server_worker.py |
-| Titik penggantian adapter ke SSH sebenarnya | simulation/remote_client.py |
-| Setup server tiruan dan eksekusi proses | simulation/server.py |
+| CSV, transformasi dan safe cleanup | scripts/transformation.py |
+| Eksekusi proses transform/save/cleanup | scripts/server_worker.py |
+| Adapter pengganti SSH | simulation/remote_client.py |
+| Server HTTP simulasi | simulation/server.py |
 
 ## 11. Branching Mechanism
 
@@ -224,41 +222,75 @@ run_checker; JSON invalid menghentikan alur pada read_result.
 | CSV zero byte atau header valid tanpa record | JSON NO_DATA; branch ke no_data |
 | Direktori tidak ada/permission denied | Checker gagal; JSON ERROR jika dapat ditulis |
 | CSV corrupt/schema salah | Checker gagal, bukan NO_DATA |
-| JSON hasil hilang/kosong/rusak/identity berbeda | read_result FAILED |
-| Status tidak dikenal/ERROR saat validasi | read_result FAILED |
+| JSON hasil hilang/kosong/rusak/identity berbeda | check_data FAILED |
+| Status tidak dikenal/ERROR saat validasi | check_data FAILED |
 
 Internal inspect_data memakai AVAILABLE; checker mengubahnya menjadi NEW_DATA
 pada kontrak JSON. Branch mengembalikan ID seperti motorkux.sales.transform atau
 motorkux.sales.no_data. Semua metadata task memakai return XCom, bukan key
 availability lama. Metadata kecil mencakup path/count/fingerprint, bukan dataset.
 
-### Lokasi history JSON
-
-Pada host, relatif terhadap root project:
+### Lokasi hasil JSON: satu file tetap per entity
 
 ```text
-working/check-results/<prefix>/<identity-hash>.json
+working/checks/
+  motorkux_customer.json
+  motorkux_sales.json
+  motorkux_vehicle.json
+  astranet_dealer.json
+  astranet_inventory.json
+  astranet_transaction.json
 ```
 
-Di checker-server:
+Server melihat file yang sama di `/srv/checker/working/checks/`. Setiap entity
+menimpa hanya file miliknya menggunakan temporary file unik dan os.replace.
+Tidak ada penggabungan per run, daftar attempt, checks_complete, atau lock bersama.
+Enam entity dapat berjalan paralel karena menulis enam file yang berbeda.
 
-```text
-/srv/checker/working/check-results/<prefix>/<identity-hash>.json
+Contoh hasil (metadata fingerprint disingkat):
+
+```json
+{
+  "schema_version": 1,
+  "dag_id": "poc_no_data_handling",
+  "run_id": "manual__...",
+  "source": "motorkux",
+  "entity": "customer",
+  "attempt_id": "...",
+  "checked_at": "2026-12-10T08:00:00+00:00",
+  "status": "NEW_DATA",
+  "reason": "Data available",
+  "metadata": {"input_rows": 100}
+}
 ```
 
-Buka task `prepare_check` -> XCom -> `return_value`, cari `result_file`.
-Gabungkan `working/check-results/` dengan nilai tersebut untuk menemukan file.
-JSON berisi schema_version, dag_id, run_id, source, entity, attempt_id, checked_at,
-status, reason, dan metadata. Cleanup tidak menghapus history ini.
+UUID baru dibuat setiap eksekusi/retry check_data. Pembaca memvalidasi dag_id,
+run_id, source, entity, dan attempt_id. File lama yang tertinggal ketika checker
+gagal tidak diterima sebagai hasil baru. JSON hilang/kosong/rusak, identity salah,
+atau status ERROR tetap membuat task FAILED, bukan NO_DATA. Batas hasil 64 KiB.
 
-Untuk demo tanpa Docker, lokasi berbeda:
-`working/demo-server/<uuid>/working/check-results/`.
+Buka task check_data -> XCom -> check_attempt untuk result_file dan attempt_id.
+Key check_result berisi hasil valid; return_value berisi branch ID. Gabungkan
+working/checks dengan result_file untuk melihat hasil pada host.
 
-Identity hasil wajib sama dengan prepare; tidak ada fallback ke hasil lama.
-Output ditulis atomic dan history attempt existing tidak boleh ditimpa.
-**Untuk rerun checker, clear prepare_check beserta downstream atau buat DAG run
-baru.** Clear hanya run_checker tidak menghasilkan UUID baru; retries tetap 0.
-File input tidak ada bisa NO_DATA, tetapi JSON hasil checker tidak ada adalah error.
+**Batas overwrite:** history JSON sebelumnya hilang setelah file ditimpa.
+Log Airflow tetap memiliki penyimpanan tersendiri. Satu entity tidak boleh memiliki
+dua checker yang bertumpang tindih; max_active_runs=1 membantu untuk DAG ini,
+bukan penguncian DAG lain/pemanggilan manual. Jika overlap terjadi, identity check
+mencegah keputusan salah, tetapi salah satu task dapat gagal karena hasil tertimpa.
+
+Setelah upgrade, pastikan tidak ada run aktif, lalu:
+
+```powershell
+docker compose restart checker-server airflow-dag-processor
+```
+
+Gunakan DAG run baru. XCom run lama menunjuk format path sebelumnya dan tidak lagi
+dipakai workflow baru. Arsip format lama dan sidecar lock dari implementasi
+gabungan sudah dibersihkan; hasil terbaru berada pada enam file entity di checks.
+
+Demo tanpa Docker memakai simulation/output/<uuid>/working/checks dengan aturan
+file per entity yang sama. Cleanup business data tidak menghapus hasil JSON.
 
 ## 12. Trigger Rule Explanation
 
@@ -411,7 +443,7 @@ python -m simulation.demo_flow --scenario all_empty
 ```
 
 Demo memakai server HTTP loopback dan child process sungguhan. Data terisolasi di
-working/demo-server/<uuid>; staging utama tidak diubah. History/L1 dipertahankan.
+simulation/output/<uuid>; staging utama tidak diubah. History/L1 dipertahankan.
 Ini integration simulator, bukan eksekusi DAG scheduler Airflow.
 
 ## 16. Start Airflow
@@ -464,12 +496,12 @@ python -m simulation.generate_dummy_data --scenario all_data --reset
 | TC05 | partial_data (customer dan inventory missing) | SUCCESS |
 | TC06 | header_only | SUCCESS |
 | TC07 | zero_byte | SUCCESS |
-| TC08 | corrupt_data | FAILED pada run_checker |
-| TC09 | invalid_schema | FAILED pada run_checker |
+| TC08 | corrupt_data | FAILED pada check_data |
+| TC09 | invalid_schema | FAILED pada check_data |
 | TC10 | transformation_error | FAILED pada transform |
 | TC11 | L1 read-only override | FAILED pada save_to_l1 |
 | TC12 | Setelah TC01 trigger lagi tanpa generator | SUCCESS |
-| TC13 | Permission fixture server | FAILED pada run_checker |
+| TC13 | Permission fixture server | FAILED pada check_data |
 | TC14 | Staging berubah sebelum cleanup | FAILED pada cleanup |
 
 Urutan demo: TC01 -> TC12 -> TC05 -> TC04 -> TC08 -> TC10.
@@ -501,7 +533,7 @@ docker compose exec --user 0 checker-server bash -ec 'mkdir -p /tmp/poc-permissi
 docker compose exec airflow-scheduler airflow dags trigger poc_no_data_handling
 ```
 
-Tunggu run_checker MotorkuX FAILED. Pulihkan dengan `docker compose up -d checker-server`.
+Tunggu check_data MotorkuX FAILED. Pulihkan dengan `docker compose up -d checker-server`.
 Environment POC_SERVER_ROOT kembali normal dan container fixture diganti.
 
 ### TC14: perubahan staging setelah save
@@ -524,7 +556,7 @@ docker compose exec airflow-scheduler airflow dags list-import-errors
 ```
 
 Test remote_flow benar-benar memakai HTTP lokal dan subprocess server. Marker
-integration memeriksa import Airflow, 56 task, dependency dan trigger rule, bukan
+integration memeriksa import Airflow, 38 task, dependency dan trigger rule, bukan
 menjalankan scheduler DAG. Eksekusi DAG harus dibuktikan melalui run/task states
 serta filesystem. Test menggunakan direktori temporer, bukan staging utama.
 
@@ -532,10 +564,7 @@ serta filesystem. Test menggunakan direktori temporer, bukan staging utama.
 
 | Task | Ada data | No data | Checker gagal | Transform gagal |
 |---|---|---|---|---|
-| prepare_check | SUCCESS | SUCCESS | SUCCESS | SUCCESS |
-| run_checker | SUCCESS | SUCCESS | FAILED | SUCCESS |
-| read_result | SUCCESS | SUCCESS | UPSTREAM_FAILED | SUCCESS |
-| branch | SUCCESS | SUCCESS | UPSTREAM_FAILED | SUCCESS |
+| check_data | SUCCESS | SUCCESS | FAILED | SUCCESS |
 | transform | SUCCESS | SKIPPED | UPSTREAM_FAILED | FAILED |
 | save_to_l1 | SUCCESS | SKIPPED | UPSTREAM_FAILED | UPSTREAM_FAILED |
 | cleanup | SUCCESS | SKIPPED | UPSTREAM_FAILED | UPSTREAM_FAILED |
@@ -543,25 +572,27 @@ serta filesystem. Test menggunakan direktori temporer, bukan staging utama.
 | finish | SUCCESS | SUCCESS | UPSTREAM_FAILED | UPSTREAM_FAILED |
 | DAG | SUCCESS | SUCCESS | FAILED | FAILED |
 
-CSV no-data tidak mengubah L1 existing dan tidak menjalankan cleanup. Checker
-error menulis history ERROR jika memungkinkan lalu exit nonzero. JSON invalid
-menyebabkan read_result FAILED, branch dan task downstream tidak dijalankan.
+No data tidak mengubah L1 existing atau menjalankan cleanup. Kegagalan server,
+JSON hilang/rusak, dan identity berbeda membuat check_data FAILED. Checker tetap
+menulis history ERROR jika memungkinkan sebelum exit nonzero.
 
 ### Hasil verifikasi yang sudah dijalankan pada sesi implementasi
 
 - Host: Python 3.11.7, Pandas 2.2.3, pytest 7.4.0 yang sudah tersedia.
-- Pengujian setelah pemisahan simulation: **44 passed, 1 skipped**. Skipped adalah
+- Pengujian setelah overwrite JSON per entity: **46 passed, 1 skipped**. Skipped adalah
   test import Airflow karena Airflow tidak terpasang di host.
 - Syntax modul dan konfigurasi Compose utama serta dua override lolos validasi.
 - Demo all_data: enam cabang transform dan enam cleanup sukses; all_empty: enam
   cabang no-data; corrupt_data: exit gagal sesuai harapan, lima entity lain selesai.
 - Pengujian lokal tersebut bukan bukti eksekusi scheduler. Akses Docker daemon
   dari sesi agent ditolak; import/UI/run versi terbaru belum diverifikasi langsung
-  oleh agent. Pengguna sudah dapat melihat history pada working/check-results.
+  oleh agent. Pengguna sudah dapat melihat history pada working/checks.
 - Perbaikan ACL staging/L1/working pada workspace sebelumnya memungkinkan generator
   lokal berjalan. Tidak perlu mengulang perubahan izin jika sudah berfungsi.
 
-Perubahan README ini tidak menjalankan ulang DAG atau pengujian tersebut.
+Callable check_and_branch juga dicoba langsung dengan server simulator: data ada
+memilih transform, data kosong memilih no_data, metadata XCom sesuai, dan setiap
+eksekusi mendapat UUID baru. Ini belum merupakan eksekusi scheduler Airflow.
 
 ## 20. Acceptance Criteria
 
@@ -592,15 +623,15 @@ exception yang mengubah error menjadi NO_DATA.
 ## 22. Cleanup Mechanism
 
 Check merekam SHA-256, size, mtime_ns, inode dan transform memverifikasinya lagi.
-Working file unik berada dalam hash run ID. Save menulis temporary file di folder
+Working file unik berada dalam working/temp/<run-id-aman>/<source>/<entity>. Save menulis temporary file di folder
 L1 yang sama, flush/fsync, validasi schema/count, `os.replace`, lalu baca/validasi
 ulang. Metadata save mencatat fingerprint output. Cleanup memvalidasi output,
 fingerprint L1 dan staging, serta lokasi input/temp; lalu menghapus hanya input
 entity dan temporary file tersebut. Symlink/escape path ditolak.
 
 Failure transform/save meninggalkan staging dan working file untuk investigasi.
-Temporary file atomic write dibersihkan dalam finally. Direktori working yang kosong
-dapat tetap ada. Tidak ada wildcard deletion, penghapusan direktori staging, atau
+Temporary file atomic write dibersihkan dalam finally. Direktori entity/source/run temporary yang kosong dipangkas setelah cleanup
+sukses; working/temp tetap tersedia. Tidak ada wildcard deletion, penghapusan direktori staging, atau
 penghapusan L1. Semua task cleanup bergantung pada save yang sukses.
 
 ## 23. Limitations
@@ -616,10 +647,11 @@ Tidak ada lock terdistribusi; producer harus berhenti menulis saat batch diprose
 Perubahan sangat dekat antara verifikasi dan unlink tetap merupakan race filesystem.
 Max active runs 1 mencegah dua run DAG bersaing, tetapi tidak mengunci writer eksternal.
 Rerun pemrosesan setelah cleanup memerlukan batch baru; untuk check baru, clear
-prepare_check beserta downstream atau buat DAG run baru. Apabila
+check_data beserta downstream atau buat DAG run baru. Apabila
 validasi setelah replace gagal, staging tetap disimpan tetapi L1 mungkin sudah baru.
 Working file dari task gagal sengaja dipertahankan; tidak ada retention otomatis.
-History JSON belum memiliki retention. HTTP simulasi bukan SSH dan tidak
+Hasil JSON hanya menyimpan check terakhir per entity. Tidak ada lock bersama;
+eksekusi tumpang tindih pada entity yang sama harus dicegah oleh orchestration. HTTP simulasi bukan SSH dan tidak
 menguji autentikasi SSH/network produksi. Compose, secret demo, dan
 SimpleAuthManager ditujukan untuk development lokal.
 

@@ -17,7 +17,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", choices=SCENARIOS, default="all_data")
     args = parser.parse_args()
-    root = ROOT / "working" / "demo-server" / uuid4().hex
+    root = ROOT / "simulation" / "output" / uuid4().hex
     generate(args.scenario, root=root)
     server = make_server("127.0.0.1", 0, root)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

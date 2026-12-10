@@ -13,9 +13,8 @@ LOG = logging.getLogger(__name__)
 
 def run_checker(prepared, server_root):
     output = result_path(server_root, prepared)
-    # Prepare ulang sebelum rerun checker. Jangan menimpa history attempt lama.
-    if output.exists():
-        raise FileExistsError("Attempt already has history; rerun prepare_check and its downstream tasks")
+    # Satu file tetap per entity. Checker sukses/error menimpa hasil sebelumnya.
+    # Airflow menolak hasil lama jika run_id/attempt_id tidak cocok.
     try:
         metadata = inspect_data(prepared["source"], prepared["entity"],
                                 root=server_root, run_id=prepared["run_id"])

@@ -1,6 +1,7 @@
 """Integration lokal server HTTP + proses checker/worker, bukan DAG scheduler."""
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -57,7 +58,9 @@ def test_remote_processing_and_rerun_preserve_l1(remote):
     assert read(client, rerun)["status"] == "NO_DATA"
     assert output.read_bytes() == before
     assert result_path(root, prepared).exists()
-    assert result_path(root, rerun).exists()
+    assert result_path(root, rerun) == result_path(root, prepared)
+    with pytest.raises(ValueError, match="run_id"):
+        read(client, prepared)
 
 
 @pytest.mark.parametrize("scenario,entity", [("corrupt_data", "sales"), ("invalid_schema", "customer")])
@@ -89,15 +92,26 @@ def test_missing_corrupt_empty_and_old_json_fail(remote):
             read(client, prepared)
 
 
-def test_existing_attempt_cannot_be_overwritten(tmp_path):
+def test_latest_entity_result_overwrites_and_old_attempt_is_rejected(tmp_path):
     generate(root=tmp_path)
+    first = prepare_check("motorkux", "customer", "run")
+    run_checker(first, tmp_path)
+    path = result_path(tmp_path, first)
+    second = prepare_check("motorkux", "customer", "run")
+    run_checker(second, tmp_path)
+    assert result_path(tmp_path, second) == path
+    assert validate_result(path.read_text(), second)["attempt_id"] == second["attempt_id"]
+    with pytest.raises(ValueError, match="attempt_id"):
+        validate_result(path.read_text(), first)
+
+
+def test_entity_path_is_readable_and_safe(tmp_path):
     prepared = prepare_check("motorkux", "customer", "run")
-    run_checker(prepared, tmp_path)
-    path = result_path(tmp_path, prepared)
-    before = path.read_bytes()
-    with pytest.raises(FileExistsError):
-        run_checker(prepared, tmp_path)
-    assert path.read_bytes() == before
+    assert result_path(tmp_path, prepared) == tmp_path / "working/checks/motorkux_customer.json"
+    with pytest.raises(ValueError, match="Invalid result path"):
+        result_path(tmp_path, {**prepared, "result_file": "../outside.json"})
+    with pytest.raises(ValueError, match="Invalid source"):
+        prepare_check("../outside", "customer", "run")
 
 
 def test_server_missing_directory_is_failure(remote):
@@ -149,3 +163,25 @@ def test_remote_cleanup_rejects_changed_staging(remote):
         client.command("cleanup", payload)
     assert path.exists()
     assert (root / "l1/motorkux/customer.csv").exists()
+
+
+def test_parallel_entities_have_separate_files_and_retry_only_overwrites_own(remote):
+    client, root = remote
+    generate(root=root)
+    identities = [prepare_check(source, entity, "run")
+                  for source, entities in {"motorkux": ["customer", "sales", "vehicle"],
+                    "astranet": ["dealer", "inventory", "transaction"]}.items() for entity in entities]
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        assert len(list(executor.map(lambda identity: client.command("run_checker", {"prepared": identity}), identities))) == 6
+    assert len(list((root / "working/checks").glob("*.json"))) == 6
+    before = {identity["entity"]: result_path(root, identity).read_bytes() for identity in identities}
+    for identity in identities:
+        assert read(client, identity)["status"] == "NEW_DATA"
+    retry = prepare_check("motorkux", "customer", "run")
+    client.command("run_checker", {"prepared": retry})
+    assert read(client, retry)["attempt_id"] == retry["attempt_id"]
+    with pytest.raises(ValueError, match="attempt_id"):
+        read(client, identities[0])
+    for identity in identities[1:]:
+        assert result_path(root, identity).read_bytes() == before[identity["entity"]]
+    assert len(list((root / "working/checks").glob("*.json"))) == 6

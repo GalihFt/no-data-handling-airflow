@@ -82,6 +82,7 @@ def test_transform_save_cleanup_and_rerun(batch, source, entity):
     t.cleanup(source, entity, metadata, "test-run", batch)
     assert not Path(metadata["input_path"]).exists()
     assert not Path(metadata["work_path"]).exists()
+    assert not Path(metadata["work_path"]).parent.exists()
     assert t.inspect_data(source, entity, batch)["status"] == "NO_DATA"
     assert output.read_bytes() == before
 

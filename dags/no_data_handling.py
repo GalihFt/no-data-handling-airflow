@@ -35,38 +35,33 @@ dag = DAG(
 # 2. FUNGSI TASK - terlihat langsung di file DAG
 # Tahap 2 tetap scripts/server_checker.py pada server sumber.
 # ---------------------------------------------------------------------------
-def prepare_task(source, entity, run_id, dag, **_):
-    # TAHAP 1: hanya identitas; tidak membaca data sumber.
+def check_and_branch(source, entity, group_id, ti, run_id, dag, **_):
+    # Semua tahap check menjadi satu task; UUID baru pada setiap eksekusi/retry.
     prepared = prepare_check(source, entity, run_id, dag.dag_id)
+    ti.xcom_push(key="check_attempt", value=prepared)
     LOG.info("[1 PREPARE] %s", prepared)
-    return prepared
 
+    # TAHAP 2: server_checker.py pada server memeriksa CSV dan menulis JSON.
+    # TAHAP 3: panggil checker melalui adapter SIMULASI SSH.
+    client = RemoteClient()
+    LOG.info("[3 RUN SERVER] attempt=%s", prepared["attempt_id"])
+    client.command("run_checker", {"prepared": prepared})
 
-def run_checker_task(group_id, ti, **_):
-    # TAHAP 3: analog SSHOperator menjalankan script TAHAP 2 di server.
-    prepared = ti.xcom_pull(task_ids=f"{group_id}.prepare_check")
-    LOG.info("[3 RUN SERVER] checker=%s.%s attempt=%s", prepared["source"], prepared["entity"], prepared["attempt_id"])
-    return RemoteClient().command("run_checker", {"prepared": prepared})
-
-
-def read_result_task(group_id, ti, **_):
-    # TAHAP 4: analog SSH cat/SFTP, lalu validasi JSON di Airflow.
-    prepared = ti.xcom_pull(task_ids=f"{group_id}.prepare_check")
-    response = RemoteClient().command("read_result", {"prepared": prepared})
+    # TAHAP 4: baca exact JSON dan validasi identity sebelum dipakai.
+    response = client.command("read_result", {"prepared": prepared})
     result = validate_result(response["raw_json"], prepared)
-    LOG.info("[4 READ + VALIDATE] status=%s history=%s reason=%s", result["status"], prepared["result_file"], result["reason"])
-    return result
+    ti.xcom_push(key="check_result", value=result)
+    LOG.info("[4 READ + VALIDATE] status=%s history=%s reason=%s",
+             result["status"], prepared["result_file"], result["reason"])
 
-
-def branch_task(group_id, ti, **_):
-    # TAHAP 5: tidak menjalankan checker, tidak membaca staging.
-    result = ti.xcom_pull(task_ids=f"{group_id}.read_result")
+    # TAHAP 5: return branch ID, bukan dataset.
     branch = choose_branch(result, group_id)
     LOG.info("[5 BRANCH] %s", branch)
     return branch
 
+
 def process_task(source, entity, group_id, ti, run_id, **_):
-    result = ti.xcom_pull(task_ids=f"{group_id}.read_result")
+    result = ti.xcom_pull(task_ids=f"{group_id}.check_data", key="check_result")
     return RemoteClient().command("transform", {"source": source, "entity": entity,
         "metadata": result["metadata"], "run_id": run_id})
 
@@ -82,7 +77,7 @@ def cleanup_task(source, entity, group_id, ti, run_id, **_):
 
 
 def no_data_task(source, entity, group_id, ti, run_id, **_):
-    result = ti.xcom_pull(task_ids=f"{group_id}.read_result")
+    result = ti.xcom_pull(task_ids=f"{group_id}.check_data", key="check_result")
     LOG.info("run_id=%s source=%s entity=%s status=NO_DATA reason=%s action=skip_processing",
              run_id, source, entity, result["reason"])
 
@@ -95,25 +90,9 @@ def create_entity_pipeline(source, entity):
     with TaskGroup(group_id=entity) as group:
         kwargs = {"source": source, "entity": entity, "group_id": group.group_id}
 
-        # TAHAP 1: siapkan identitas dan alamat JSON.
-        prepare = PythonOperator(
-            task_id="prepare_check", python_callable=prepare_task, op_kwargs=kwargs,
-        )
-
-        # TAHAP 2: script server_checker.py mengecek data dan menulis JSON di server.
-        # TAHAP 3: task ini memanggil script tersebut melalui SIMULASI SSH.
-        run = PythonOperator(
-            task_id="run_checker", python_callable=run_checker_task, op_kwargs=kwargs,
-        )
-
-        # TAHAP 4: baca dan validasi JSON milik attempt saat ini.
-        read = PythonOperator(
-            task_id="read_result", python_callable=read_result_task, op_kwargs=kwargs,
-        )
-
-        # TAHAP 5: pilih jalur NEW_DATA atau NO_DATA.
-        branch = BranchPythonOperator(
-            task_id="branch", python_callable=branch_task, op_kwargs=kwargs,
+        # Satu task untuk prepare -> run checker -> read/validate -> branch.
+        check = BranchPythonOperator(
+            task_id="check_data", python_callable=check_and_branch, op_kwargs=kwargs,
         )
         no_data = PythonOperator(
             task_id="no_data", python_callable=no_data_task, op_kwargs=kwargs,
@@ -134,8 +113,7 @@ def create_entity_pipeline(source, entity):
         )
 
         # FLOW ENTITY
-        prepare >> run >> read >> branch
-        branch >> [transform, no_data]
+        check >> [transform, no_data]
         transform >> save >> cleanup >> finish
         no_data >> finish
 

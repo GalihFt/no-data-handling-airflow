@@ -11,11 +11,17 @@ from uuid import uuid4
 IDENTITY_FIELDS = ("dag_id", "run_id", "source", "entity", "attempt_id")
 
 
+def run_folder(run_id, dag_id="poc_no_data_handling"):
+    readable = re.sub(r"[^A-Za-z0-9_-]+", "_", run_id).strip("_")[:70] or "run"
+    key = hashlib.sha256(json.dumps([dag_id, run_id]).encode()).hexdigest()[:12]
+    return f"{readable}_{key}"
+
+
 def result_file(identity):
-    key = hashlib.sha256(json.dumps(
-        {key: identity[key] for key in IDENTITY_FIELDS}, sort_keys=True,
-    ).encode()).hexdigest()
-    return f"{key[:2]}/{key}.json"
+    for key in ("source", "entity"):
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", identity[key]):
+            raise ValueError(f"Invalid {key}")
+    return f"{identity['source']}_{identity['entity']}.json"
 
 
 def prepare_check(source, entity, run_id, dag_id="poc_no_data_handling"):
@@ -31,7 +37,7 @@ def result_path(server_root, prepared):
     expected = result_file(prepared)
     if prepared["result_file"] != expected:
         raise ValueError("Invalid result path for identity")
-    base = Path(server_root).resolve() / "working" / "check-results"
+    base = Path(server_root).resolve() / "working" / "checks"
     path = base / expected
     if path.resolve() != path:
         raise ValueError("Unsafe result path")
@@ -44,10 +50,18 @@ def write_result(path, prepared, status, reason, metadata=None, **extra):
               "checked_at": datetime.now(timezone.utc).isoformat(),
               "status": status, "reason": reason, "metadata": metadata or {}, **extra}
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Timpa hanya file entity sendiri; run/attempt diverifikasi oleh pembaca.
+    atomic_write(path, result)
+
+
+def atomic_write(path, document):
+    serialized = json.dumps(document, indent=2)
+    if len(serialized.encode("utf-8")) > 65536:
+        raise ValueError("Result exceeds 64 KiB limit; previous result retained")
     handle, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            json.dump(result, stream, indent=2)
+            stream.write(serialized)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
@@ -57,7 +71,7 @@ def write_result(path, prepared, status, reason, metadata=None, **extra):
 
 def validate_result(raw, prepared):
     """TAHAP 4: JSON hilang/rusak/hasil lama bukan NO_DATA."""
-    if len(raw.encode()) > 65536:
+    if len(raw.encode("utf-8")) > 65536:
         raise ValueError("Result exceeds metadata limit")
     result = json.loads(raw)
     if not isinstance(result, dict) or type(result.get("schema_version")) is not int or result["schema_version"] != 1:

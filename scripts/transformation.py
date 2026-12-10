@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
+from scripts.check_protocol import run_folder
 
 LOG = logging.getLogger(__name__)
 ROOT = Path(os.environ.get("POC_ROOT", Path(__file__).resolve().parents[1]))
@@ -136,9 +137,8 @@ def transform_frame(frame, source, entity):
 
 
 def work_directory(root, run_id, source, entity):
-    key = hashlib.sha256(run_id.encode()).hexdigest()
-    base = Path(root).resolve() / "working"
-    path = base / key / source / entity
+    base = Path(root).resolve() / "working" / "temp"
+    path = base / run_folder(run_id) / source / entity
     if path.resolve() != path:
         raise ValueError("Unsafe working directory")
     return path
@@ -205,4 +205,13 @@ def cleanup(source, entity, metadata, run_id, root=ROOT):
         raise RuntimeError("Staging changed before cleanup; retained for investigation")
     path.unlink()
     temporary.unlink()
+    # Prune hanya direktori kosong; file milik proses lain tidak pernah dihapus.
+    base = Path(root).resolve() / "working" / "temp"
+    current = directory
+    while current != base:
+        try:
+            current.rmdir()
+        except OSError:
+            break
+        current = current.parent
     log_event(run_id, source, entity, input_path=str(path), output_path=str(output), cleanup="SUCCESS")
