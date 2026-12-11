@@ -54,7 +54,7 @@ def test_directory_missing_and_permission_denied(batch, monkeypatch):
 
 @pytest.mark.parametrize("scenario,suffix", [("all_data", "transform"), ("all_empty", "no_data")])
 def test_fully_qualified_branch(tmp_path, scenario, suffix):
-    from scripts.check_protocol import choose_branch
+    from scripts.server_checker import choose_branch
     generate(scenario, root=tmp_path)
     metadata = t.inspect_data("motorkux", "sales", tmp_path)
     status = "NEW_DATA" if metadata["status"] == "AVAILABLE" else "NO_DATA"

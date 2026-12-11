@@ -7,9 +7,8 @@ from airflow.sdk import DAG, TaskGroup
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.providers.standard.operators.python import BranchPythonOperator, PythonOperator
 
-from scripts.check_protocol import prepare_check, validate_result, choose_branch
-# Adapter PoC saja; produksi mengganti ini dengan transport SSH.
-from simulation.remote_client import RemoteClient
+from scripts.server_checker import choose_branch, prepare_check, read_result, run_checker
+from scripts.transformation import ROOT, cleanup, save_to_l1, transform
 
 LOG = logging.getLogger(__name__)
 
@@ -21,7 +20,7 @@ args = {"retries": 0}
 
 dag = DAG(
     dag_id="poc_no_data_handling",
-    description="Prepare, run checker server, read JSON, dan branch per entity",
+    description="Cek CSV staging dan pilih cabang per entity",
     default_args=args,
     schedule=None,
     catchup=False,
@@ -33,7 +32,6 @@ dag = DAG(
 
 # ---------------------------------------------------------------------------
 # 2. FUNGSI TASK - terlihat langsung di file DAG
-# Tahap 2 tetap scripts/server_checker.py pada server sumber.
 # ---------------------------------------------------------------------------
 def check_and_branch(source, entity, group_id, ti, run_id, dag, **_):
     # Semua tahap check menjadi satu task; UUID baru pada setiap eksekusi/retry.
@@ -41,39 +39,34 @@ def check_and_branch(source, entity, group_id, ti, run_id, dag, **_):
     ti.xcom_push(key="check_attempt", value=prepared)
     LOG.info("[1 PREPARE] %s", prepared)
 
-    # TAHAP 2: server_checker.py pada server memeriksa CSV dan menulis JSON.
-    # TAHAP 3: panggil checker melalui adapter SIMULASI SSH.
-    client = RemoteClient()
-    LOG.info("[3 RUN SERVER] attempt=%s", prepared["attempt_id"])
-    client.command("run_checker", {"prepared": prepared})
+    # Jalankan checker langsung. Hasilnya ditulis ke working/checks/.
+    run_checker(prepared, ROOT)
 
-    # TAHAP 4: baca exact JSON dan validasi identity sebelum dipakai.
-    response = client.command("read_result", {"prepared": prepared})
-    result = validate_result(response["raw_json"], prepared)
+    # Baca JSON lokal dan cocokkan identitasnya dengan permintaan ini.
+    result = read_result(ROOT, prepared)
     ti.xcom_push(key="check_result", value=result)
-    LOG.info("[4 READ + VALIDATE] status=%s history=%s reason=%s",
+    LOG.info("[3 READ + VALIDATE] status=%s history=%s reason=%s",
              result["status"], prepared["result_file"], result["reason"])
 
     # TAHAP 5: return branch ID, bukan dataset.
     branch = choose_branch(result, group_id)
-    LOG.info("[5 BRANCH] %s", branch)
+    LOG.info("[4 BRANCH] %s", branch)
     return branch
 
 
 def process_task(source, entity, group_id, ti, run_id, **_):
     result = ti.xcom_pull(task_ids=f"{group_id}.check_data", key="check_result")
-    return RemoteClient().command("transform", {"source": source, "entity": entity,
-        "metadata": result["metadata"], "run_id": run_id})
+    return transform(source, entity, result["metadata"], run_id)
 
 
 def save_task(source, entity, group_id, ti, run_id, **_):
-    return RemoteClient().command("save_to_l1", {"source": source, "entity": entity,
-        "metadata": ti.xcom_pull(task_ids=f"{group_id}.transform"), "run_id": run_id})
+    metadata = ti.xcom_pull(task_ids=f"{group_id}.transform")
+    return save_to_l1(source, entity, metadata, run_id)
 
 
 def cleanup_task(source, entity, group_id, ti, run_id, **_):
-    return RemoteClient().command("cleanup", {"source": source, "entity": entity,
-        "metadata": ti.xcom_pull(task_ids=f"{group_id}.save_to_l1"), "run_id": run_id})
+    metadata = ti.xcom_pull(task_ids=f"{group_id}.save_to_l1")
+    return cleanup(source, entity, metadata, run_id)
 
 
 def no_data_task(source, entity, group_id, ti, run_id, **_):
@@ -99,13 +92,13 @@ def create_entity_pipeline(source, entity):
         )
 
         # PEMROSESAN DATA — terpisah dari tugas checker dan branching.
-        transform = PythonOperator(
+        transform_step = PythonOperator(
             task_id="transform", python_callable=process_task, op_kwargs=kwargs,
         )
         save = PythonOperator(
             task_id="save_to_l1", python_callable=save_task, op_kwargs=kwargs,
         )
-        cleanup = PythonOperator(
+        cleanup_step = PythonOperator(
             task_id="cleanup", python_callable=cleanup_task, op_kwargs=kwargs,
         )
         finish = EmptyOperator(
@@ -113,8 +106,8 @@ def create_entity_pipeline(source, entity):
         )
 
         # FLOW ENTITY
-        check >> [transform, no_data]
-        transform >> save >> cleanup >> finish
+        check >> [transform_step, no_data]
+        transform_step >> save >> cleanup_step >> finish
         no_data >> finish
 
     return group

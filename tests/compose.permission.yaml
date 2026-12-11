@@ -1,5 +1,5 @@
 # Dedicated container-private fixture, never chmod the Windows host staging.
 services:
-  checker-server:
+  airflow-scheduler:
     environment:
-      POC_SERVER_ROOT: /tmp/poc-permission-case
+      POC_ROOT: /tmp/poc-permission-case

@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 import logging
 import os
 import re
@@ -12,7 +13,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
-from scripts.check_protocol import run_folder
 
 LOG = logging.getLogger(__name__)
 ROOT = Path(os.environ.get("POC_ROOT", Path(__file__).resolve().parents[1]))
@@ -79,16 +79,20 @@ def fingerprint(path):
             "inode": stat.st_ino}
 
 
-def inspect_data(source, entity, root=ROOT, run_id="local"):
-    path = entity_path(root, "staging", source, entity)
+def read_staging(path):
     # Enumerating is deliberate: an inaccessible directory is an error even if
     # the individual entity file does not exist.
     list(path.parent.iterdir())
     try:
-        raw = path.read_bytes()
+        return path.read_bytes()
     except FileNotFoundError:
         if not path.parent.is_dir():
             raise
+        return None
+
+
+def validate_staging(path, raw, source, entity, run_id):
+    if raw is None:
         result = {"status": "NO_DATA", "reason": "Staging file not found", "input_rows": 0}
     else:
         snapshot = fingerprint(path)
@@ -102,6 +106,11 @@ def inspect_data(source, entity, root=ROOT, run_id="local"):
     result["input_path"] = str(path)
     log_event(run_id, source, entity, **result)
     return result
+
+
+def inspect_data(source, entity, root=ROOT, run_id="local"):
+    path = entity_path(root, "staging", source, entity)
+    return validate_staging(path, read_staging(path), source, entity, run_id)
 
 
 def transform_frame(frame, source, entity):
@@ -138,7 +147,9 @@ def transform_frame(frame, source, entity):
 
 def work_directory(root, run_id, source, entity):
     base = Path(root).resolve() / "working" / "temp"
-    path = base / run_folder(run_id) / source / entity
+    readable_run_id = re.sub(r"[^A-Za-z0-9_-]+", "_", run_id).strip("_")[:70] or "run"
+    run_key = hashlib.sha256(json.dumps(["poc_no_data_handling", run_id]).encode()).hexdigest()[:12]
+    path = base / f"{readable_run_id}_{run_key}" / source / entity
     if path.resolve() != path:
         raise ValueError("Unsafe working directory")
     return path

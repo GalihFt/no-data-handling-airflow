@@ -1,14 +1,11 @@
-"""Demo lima tahap tanpa Docker/Airflow; staging demo terpisah dari staging utama."""
+"""Demo baca CSV, branching, dan pemrosesan lokal tanpa scheduler Airflow."""
 import argparse
 import logging
-import threading
 from uuid import uuid4
 
-from scripts.check_protocol import prepare_check, validate_result, choose_branch
-from simulation.generate_dummy_data import generate, SCENARIOS
-from simulation.remote_client import RemoteClient
-from simulation.server import make_server
-from scripts.transformation import ROOT, SOURCES
+from scripts.server_checker import choose_branch, prepare_check, read_result, run_checker
+from scripts.transformation import ROOT, SOURCES, cleanup, save_to_l1, transform
+from simulation.generate_dummy_data import SCENARIOS, generate
 
 LOG = logging.getLogger(__name__)
 
@@ -19,39 +16,29 @@ def main():
     args = parser.parse_args()
     root = ROOT / "simulation" / "output" / uuid4().hex
     generate(args.scenario, root=root)
-    server = make_server("127.0.0.1", 0, root)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    client = RemoteClient(f"http://127.0.0.1:{server.server_port}")
+    run_id = "local-demo"
     failures = []
-    try:
-        for source, entities in SOURCES.items():
-            for entity in entities:
-                try:
-                    prepared = prepare_check(source, entity, "local-demo")
-                    LOG.info("[1 PREPARE] %s", prepared)
-                    LOG.info("[2 CHECKER] scripts/server_checker.py ada di server simulasi")
-                    LOG.info("[3 RUN SERVER] kirim command melalui adapter pengganti SSH")
-                    client.command("run_checker", {"prepared": prepared})
-                    LOG.info("[4 READ + VALIDATE] baca JSON dari server")
-                    response = client.command("read_result", {"prepared": prepared})
-                    result = validate_result(response["raw_json"], prepared)
-                    LOG.info("[5 BRANCH] %s", choose_branch(result, f"{source}.{entity}"))
-                    if result["status"] == "NO_DATA":
-                        continue
-                    metadata = result["metadata"]
-                    for action in ("transform", "save_to_l1", "cleanup"):
-                        metadata = client.command(action, {"source": source, "entity": entity,
-                            "run_id": "local-demo", "metadata": metadata})
-                except Exception:
-                    LOG.exception("Entity failed: %s.%s", source, entity)
-                    failures.append(f"{source}.{entity}")
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
-    LOG.info("History dan L1 demo dipertahankan di %s", root)
-    LOG.info("Ini integration simulasi HTTP/proses; BUKAN eksekusi DAG Airflow.")
+
+    for source, entities in SOURCES.items():
+        for entity in entities:
+            try:
+                prepared = prepare_check(source, entity, run_id)
+                LOG.info("[1 PREPARE] %s", prepared)
+                run_checker(prepared, root)
+                result = read_result(root, prepared)
+                LOG.info("[3 READ + VALIDATE] status=%s", result["status"])
+                LOG.info("[4 BRANCH] %s", choose_branch(result, f"{source}.{entity}"))
+                if result["status"] == "NO_DATA":
+                    continue
+
+                transformed = transform(source, entity, result["metadata"], run_id, root=root)
+                saved = save_to_l1(source, entity, transformed, run_id, root=root)
+                cleanup(source, entity, saved, run_id, root=root)
+            except Exception:
+                LOG.exception("Entity failed: %s.%s", source, entity)
+                failures.append(f"{source}.{entity}")
+
+    LOG.info("History dan L1 demo tersedia di %s", root)
     if failures:
         raise SystemExit(f"Failed entities: {failures}")
 

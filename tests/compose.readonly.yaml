@@ -1,5 +1,5 @@
-# Scope: hanya server sumber yang menyimpan business data.
+# Jadikan L1 read-only untuk task scheduler.
 services:
-  checker-server:
+  airflow-scheduler:
     volumes:
-      - ./l1:/srv/checker/l1:ro
+      - ./l1:/opt/airflow/l1:ro
